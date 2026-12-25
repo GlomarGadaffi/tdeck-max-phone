@@ -149,7 +149,9 @@ fork -- is the remaining unproven path, along with the slow tests (6, 7, 10).
 ### If step 1 fails (never registers)
 Read the log line. "server wants a login" means the registrar is in secure mode
 and `POC_SIP_SECRET` is not set; "server refused our credentials" means the
-secret or auth user is wrong ([#28](../../issues/28)). Trying drawbridge in
+secret or auth user is wrong ([#28](../../issues/28)). Drawbridge in secure
+mode answers a wrong secret or an unknown extension with a 403 instead, which
+logs "REGISTER rejected (403)". Trying drawbridge in
 **open** registrar mode separates a login problem from a network one.
 
 ### If step 2 rings but never connects

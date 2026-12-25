@@ -79,7 +79,7 @@ This is the critical path, in dependency order. The design work is already done 
 | | |
 | :--- | :--- |
 | [#18](../../issues/18) | `placeCall()` blocks the control loop for up to ~120 s. Also the only thing preventing a **cancellable** outgoing call (UI_DESIGN §2.3), so the UI work may pull it forward. |
-| [#28](../../issues/28) | No SIP digest auth — a `401` is treated as flat rejection. Works only against drawbridge's open registrar; any conventional PBX will refuse this firmware. |
+| [#28](../../issues/28) | SIP digest auth (MD5) is implemented for REGISTER and INVITE; still to be tried against drawbridge secure mode and a conventional PBX. |
 | [#29](../../issues/29) | The A7682E 4G modem is powered at every boot and never used. Pure battery drain. |
 | [#30](../../issues/30) | Legacy `driver/i2c.h` is deprecated in ESP-IDF v6 — migrate to `driver/i2c_master.h`. |
 | [#6](../../issues/6) | 30-minute call endurance and thermal testing over Wi-Fi. |

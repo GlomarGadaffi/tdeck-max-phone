@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstddef>
 
+#include "sip_auth.hpp"
+
 class SipMessage;   // components/sip_core -- only needed by a private helper
 
 // SIP UAC/UAS for this phone. Registers as a plain LAN extension to a
@@ -31,8 +33,15 @@ public:
               const std::string &serverIp, int serverPort,
               const std::string &selfExt);
 
-    // Blocking (bounded, ~6s worst case): REGISTER our extension. Returns
-    // true on 200 OK. drawbridge's registrar is open by default -- no
+    // Digest credentials, used only if the server challenges with 401/407.
+    // An empty authUser means "same as the extension"; an empty secret means
+    // none, which is fine against drawbridge's open registrar. Call after
+    // init(). Returns false if either value is unusable (see SipAuth).
+    bool setCredentials(const std::string &authUser, const std::string &secret);
+
+    // Blocking (bounded, ~6s worst case per request, at most three requests):
+    // REGISTER our extension, answering a digest challenge if there is one.
+    // Returns true on 200 OK. drawbridge's registrar is open by default -- no
     // pre-created extension or credentials are needed.
     bool registerExt();
 
@@ -108,10 +117,19 @@ private:
     bool openRtpSocket();
     void resetDialog();
     void sendToServer(const std::string &msg);
+    void sendToServer(const char *msg, size_t len);
 
-    std::string buildRegister() const;
-    std::string buildInvite(const std::string &calleeExt) const;
-    std::string buildAck() const;
+    // These three write into the fixed buffers below and return false,
+    // leaving nothing to send, if the message does not fit.
+    bool buildRegister(const char *callId, const char *fromTag, uint32_t cseq);
+    bool buildInvite(const std::string &calleeExt);
+    bool buildAck(bool for2xx);
+
+    // Turn a 401/407 to our current request into _authLine. False means give
+    // up; the reason has been logged.
+    bool answerChallenge(int code, const char *raw, size_t len,
+                         const char *method, const char *uri);
+
     std::string buildBye() const;
     std::string buildCancel() const;
     std::string buildInviteResponse(int code, const char *reason, bool withSdp) const;
@@ -152,6 +170,17 @@ private:
 
     // Outbound-dialog fields (mirrors tincan's SipUac).
     std::string _callId, _fromTag, _remoteTag;
+    std::string _inviteBranch;    // the ACK for a non-2xx must reuse it
+    uint32_t _inviteCseq = 1;     // of the latest INVITE; the BYE is one more
+
+    // Digest auth (#28). Fixed buffers, members rather than locals because
+    // the main task's stack has no room for them.
+    SipAuth::Session _auth;
+    char _authLine[SipAuth::kAuthLineMax] = {};   // header line incl. CRLF, or ""
+    char _reqBuf[1280 + SipAuth::kAuthLineMax] = {};   // REGISTER or INVITE
+    size_t _reqLen = 0;
+    char _ackBuf[768 + SipAuth::kAuthLineMax] = {};
+    size_t _ackLen = 0;
 
     // Inbound-dialog fields, captured verbatim from the offering INVITE so
     // our responses/BYE echo the right Via/From/To/Call-ID/CSeq.

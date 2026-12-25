@@ -600,6 +600,9 @@ extern "C" void app_main(void)
         ui_render(POC_SIP_EXT_SELF, "SIP init fail", false);
         for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
     }
+    // Only used if the server challenges; a bad value is logged and leaves the
+    // phone able to use an open registrar.
+    (void)uac.setCredentials(POC_SIP_AUTH_USER, POC_SIP_SECRET);
     bool registered = uac.registerExt();
     s_uac = &uac;
 

@@ -106,6 +106,14 @@ bool TincanUac::init(const std::string &localIp, int localSipPort, int localRtpP
     return openSipSocket() && openRtpSocket();
 }
 
+bool TincanUac::setCredentials(const std::string &authUser, const std::string &secret)
+{
+    if (_auth.setCredentials(authUser.empty() ? _selfExt.c_str() : authUser.c_str(),
+                             secret.c_str())) return true;
+    ESP_LOGE(TAG, "SIP credentials unusable (too long, or a quote in the user name)");
+    return false;
+}
+
 bool TincanUac::openSipSocket()
 {
     if (_sipSock >= 0) return true;
@@ -195,6 +203,9 @@ void TincanUac::resetDialog()
     _callId.clear();
     _fromTag.clear();
     _remoteTag.clear();
+    _inviteBranch.clear();
+    _inviteCseq = 1;
+    _authLine[0] = '\0';
     _peerExt.clear();
     _inVia.clear();
     _inFrom.clear();
@@ -208,39 +219,51 @@ void TincanUac::resetDialog()
 
 void TincanUac::sendToServer(const std::string &msg)
 {
+    sendToServer(msg.data(), msg.size());
+}
+
+void TincanUac::sendToServer(const char *msg, size_t len)
+{
     sockaddr_in srv{};
     srv.sin_family = AF_INET;
     srv.sin_addr.s_addr = inet_addr(_serverIp.c_str());
     srv.sin_port = htons(_serverPort);
-    sendto(_sipSock, msg.data(), msg.size(), 0, (sockaddr *)&srv, sizeof(srv));
+    sendto(_sipSock, msg, len, 0, (sockaddr *)&srv, sizeof(srv));
 }
 
 // ── message builders ────────────────────────────────────────────────────--
-std::string TincanUac::buildRegister() const
+// Length of a snprintf() result, or 0 if it failed or was cut short.
+static size_t fitted(int n, size_t cap)
 {
-    char msg[768];
-    std::snprintf(msg, sizeof(msg),
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+bool TincanUac::buildRegister(const char *callId, const char *fromTag, uint32_t cseq)
+{
+    int n = std::snprintf(_reqBuf, sizeof(_reqBuf),
         "REGISTER sip:%s:%d SIP/2.0\r\n"
         "Via: SIP/2.0/UDP %s:%d;branch=%s\r\n"
         "Max-Forwards: 70\r\n"
         "From: <sip:%s@%s>;tag=%s\r\n"
         "To: <sip:%s@%s>\r\n"
-        "Call-ID: reg-%s@%s\r\n"
-        "CSeq: 1 REGISTER\r\n"
+        "Call-ID: %s\r\n"
+        "CSeq: %lu REGISTER\r\n"
         "Contact: <sip:%s@%s:%d;transport=UDP>\r\n"
         "Expires: %d\r\n"
+        "%s"
         "Content-Length: 0\r\n\r\n",
         _serverIp.c_str(), _serverPort,
         _localIp.c_str(), _localSipPort, randBranch().c_str(),
-        _selfExt.c_str(), _serverIp.c_str(), IDGen::GenerateID(8).c_str(),
+        _selfExt.c_str(), _serverIp.c_str(), fromTag,
         _selfExt.c_str(), _serverIp.c_str(),
-        IDGen::GenerateID(16).c_str(), _localIp.c_str(),
+        callId, (unsigned long)cseq,
         _selfExt.c_str(), _localIp.c_str(), _localSipPort,
-        POC_SIP_REG_EXPIRES);
-    return std::string(msg);
+        POC_SIP_REG_EXPIRES, _authLine);
+    _reqLen = fitted(n, sizeof(_reqBuf));
+    return _reqLen > 0;
 }
 
-std::string TincanUac::buildInvite(const std::string &calleeExt) const
+bool TincanUac::buildInvite(const std::string &calleeExt)
 {
     char sdp[512];
     int sdpLen = std::snprintf(sdp, sizeof(sdp),
@@ -255,47 +278,54 @@ std::string TincanUac::buildInvite(const std::string &calleeExt) const
         _selfExt.c_str(), _localIp.c_str(), _localIp.c_str(),
         _localRtpPort, POC_RTP_PAYLOAD_PCMU, POC_RTP_PAYLOAD_PCMU);
 
-    char msg[1280];
-    std::snprintf(msg, sizeof(msg),
+    int n = std::snprintf(_reqBuf, sizeof(_reqBuf),
         "INVITE sip:%s@%s:%d SIP/2.0\r\n"
         "Via: SIP/2.0/UDP %s:%d;branch=%s\r\n"
         "Max-Forwards: 70\r\n"
         "From: <sip:%s@%s>;tag=%s\r\n"
         "To: <sip:%s@%s>\r\n"
         "Call-ID: %s\r\n"
-        "CSeq: 1 INVITE\r\n"
+        "CSeq: %lu INVITE\r\n"
         "Contact: <sip:%s@%s:%d;transport=UDP>\r\n"
+        "%s"
         "Content-Type: application/sdp\r\n"
         "Content-Length: %d\r\n"
         "\r\n%s",
         calleeExt.c_str(), _serverIp.c_str(), _serverPort,
-        _localIp.c_str(), _localSipPort, randBranch().c_str(),
+        _localIp.c_str(), _localSipPort, _inviteBranch.c_str(),
         _selfExt.c_str(), _serverIp.c_str(), _fromTag.c_str(),
         calleeExt.c_str(), _serverIp.c_str(),
-        _callId.c_str(),
+        _callId.c_str(), (unsigned long)_inviteCseq,
         _selfExt.c_str(), _localIp.c_str(), _localSipPort,
+        _authLine,
         sdpLen, sdp);
-    return std::string(msg);
+    _reqLen = fitted(n, sizeof(_reqBuf));
+    return _reqLen > 0;
 }
 
-std::string TincanUac::buildAck() const
+// ACK for a final response to our INVITE. For a 2xx it is a new transaction
+// that repeats the INVITE's credentials, since an ACK cannot be challenged
+// (RFC 3261 13.2.2.4, 22.1); for anything else it belongs to the INVITE's
+// own transaction and must reuse its branch (17.1.1.3).
+bool TincanUac::buildAck(bool for2xx)
 {
-    char msg[768];
-    std::snprintf(msg, sizeof(msg),
+    int n = std::snprintf(_ackBuf, sizeof(_ackBuf),
         "ACK sip:%s@%s:%d SIP/2.0\r\n"
         "Via: SIP/2.0/UDP %s:%d;branch=%s\r\n"
         "Max-Forwards: 70\r\n"
         "From: <sip:%s@%s>;tag=%s\r\n"
         "To: <sip:%s@%s>;tag=%s\r\n"
         "Call-ID: %s\r\n"
-        "CSeq: 1 ACK\r\n"
+        "CSeq: %lu ACK\r\n"
+        "%s"
         "Content-Length: 0\r\n\r\n",
         _peerExt.c_str(), _serverIp.c_str(), _serverPort,
-        _localIp.c_str(), _localSipPort, randBranch().c_str(),
+        _localIp.c_str(), _localSipPort, for2xx ? randBranch().c_str() : _inviteBranch.c_str(),
         _selfExt.c_str(), _serverIp.c_str(), _fromTag.c_str(),
         _peerExt.c_str(), _serverIp.c_str(), _remoteTag.c_str(),
-        _callId.c_str());
-    return std::string(msg);
+        _callId.c_str(), (unsigned long)_inviteCseq, for2xx ? _authLine : "");
+    _ackLen = fitted(n, sizeof(_ackBuf));
+    return _ackLen > 0;
 }
 
 std::string TincanUac::buildBye() const
@@ -308,13 +338,13 @@ std::string TincanUac::buildBye() const
         "From: <sip:%s@%s>;tag=%s\r\n"
         "To: <sip:%s@%s>;tag=%s\r\n"
         "Call-ID: %s\r\n"
-        "CSeq: 2 BYE\r\n"
+        "CSeq: %lu BYE\r\n"
         "Content-Length: 0\r\n\r\n",
         _peerExt.c_str(), _serverIp.c_str(), _serverPort,
         _localIp.c_str(), _localSipPort, randBranch().c_str(),
         _selfExt.c_str(), _serverIp.c_str(), _fromTag.c_str(),
         _peerExt.c_str(), _serverIp.c_str(), _remoteTag.c_str(),
-        _callId.c_str());
+        _callId.c_str(), (unsigned long)(_inviteCseq + 1));
     return std::string(msg);
 }
 
@@ -328,13 +358,13 @@ std::string TincanUac::buildCancel() const
         "From: <sip:%s@%s>;tag=%s\r\n"
         "To: <sip:%s@%s>\r\n"
         "Call-ID: %s\r\n"
-        "CSeq: 1 CANCEL\r\n"
+        "CSeq: %lu CANCEL\r\n"
         "Content-Length: 0\r\n\r\n",
         _peerExt.c_str(), _serverIp.c_str(), _serverPort,
         _localIp.c_str(), _localSipPort, randBranch().c_str(),
         _selfExt.c_str(), _serverIp.c_str(), _fromTag.c_str(),
         _peerExt.c_str(), _serverIp.c_str(),
-        _callId.c_str());
+        _callId.c_str(), (unsigned long)_inviteCseq);
     return std::string(msg);
 }
 
@@ -423,15 +453,54 @@ std::string TincanUac::buildGenericResponse(const std::string &via, const std::s
     return std::string(msg);
 }
 
+// ── digest auth (#28) ────────────────────────────────────────────────────--
+bool TincanUac::answerChallenge(int code, const char *raw, size_t len,
+                                const char *method, const char *uri)
+{
+    switch (_auth.onChallenge(raw, len, code)) {
+        case SipAuth::Verdict::Retry:
+            break;
+        case SipAuth::Verdict::Rejected:
+            ESP_LOGE(TAG, "%s: server refused our credentials (%d)", method, code);
+            return false;
+        case SipAuth::Verdict::NoCredentials:
+            ESP_LOGE(TAG, "%s: server wants a login (%d) but POC_SIP_SECRET is not set", method, code);
+            return false;
+        case SipAuth::Verdict::Unanswerable:
+            ESP_LOGE(TAG, "%s: %d without a usable challenge (need Digest, MD5)", method, code);
+            return false;
+    }
+    // Hardware RNG. It is a true entropy source while the radio is on, and
+    // nothing gets this far without Wi-Fi.
+    uint8_t random[16];
+    esp_fill_random(random, sizeof(random));
+    if (!_auth.authorize(method, uri, random, _authLine, sizeof(_authLine))) {
+        ESP_LOGE(TAG, "%s: credentials do not fit in the request", method);
+        return false;
+    }
+    ESP_LOGI(TAG, "%s challenged (%d); retrying with credentials", method, code);
+    return true;
+}
+
 // ── REGISTER ─────────────────────────────────────────────────────────────--
 bool TincanUac::registerExt()
 {
-    const std::string reg = buildRegister();
+    // One Call-ID and From tag for the whole attempt; the CSeq goes up with
+    // each new request (RFC 3261 22.2).
+    const std::string callId = "reg-" + IDGen::GenerateID(16) + "@" + _localIp;
+    const std::string fromTag = IDGen::GenerateID(8);
+    uint32_t cseq = 1;
+    char uri[96];
+    std::snprintf(uri, sizeof(uri), "sip:%s:%d", _serverIp.c_str(), _serverPort);
+
+    _auth.begin();
+    _authLine[0] = '\0';
+    if (!buildRegister(callId.c_str(), fromTag.c_str(), cseq)) return false;
     ESP_LOGI(TAG, "REGISTER %s -> %s:%d", _selfExt.c_str(), _serverIp.c_str(), _serverPort);
 
     char rbuf[2048];
     for (int attempt = 0; attempt < 12; ++attempt) {
-        if (attempt % 2 == 0) sendToServer(reg);
+        if (attempt % 2 == 0) sendToServer(_reqBuf, _reqLen);
 
         sockaddr_in src{};
         socklen_t sl = sizeof(src);
@@ -443,6 +512,18 @@ bool TincanUac::registerExt()
         auto parsed = factory.createMessage(std::string(rbuf, n), src);
         if (!parsed.has_value()) continue;
         int code = statusCode(parsed.value()->getType());
+        if (code == 401 || code == 407) {
+            // Only a challenge to the request we just sent counts. A second
+            // copy for an earlier CSeq (we retransmit, so there can be one)
+            // would otherwise read as our credentials being refused.
+            auto &msg = *parsed.value();
+            if (headerValue(msg.getCallID()) != callId ||
+                !SipAuth::cseqMatches(msg.getCSeq(), cseq, "REGISTER")) continue;
+            if (!answerChallenge(code, rbuf, n, "REGISTER", uri)) return false;
+            if (!buildRegister(callId.c_str(), fromTag.c_str(), ++cseq)) return false;
+            attempt = -1;   // new request, new timeout; answerChallenge() bounds this
+            continue;
+        }
         if (code == 200) {
             ESP_LOGI(TAG, "registered as %s", _selfExt.c_str());
             // Refresh at half the advertised lifetime -- standard practice,
@@ -489,9 +570,16 @@ bool TincanUac::placeCall(const std::string &calleeExt)
     // requests both work the same way regardless of call direction.
     _callId = IDGen::GenerateID(16) + "@" + _localIp;
     _fromTag = IDGen::GenerateID(8);
+    _inviteBranch = randBranch();
+    char uri[128];
+    _auth.begin();
+    if (fitted(std::snprintf(uri, sizeof(uri), "sip:%s@%s:%d", calleeExt.c_str(),
+                             _serverIp.c_str(), _serverPort), sizeof(uri)) == 0 ||
+        !buildInvite(calleeExt)) {
+        ESP_LOGE(TAG, "INVITE does not fit; number too long?");
+        return false;
+    }
     _state = State::Calling;
-
-    const std::string invite = buildInvite(calleeExt);
     ESP_LOGI(TAG, "INVITE %s via %s:%d", calleeExt.c_str(), _serverIp.c_str(), _serverPort);
 
     char rbuf[2048];
@@ -507,8 +595,9 @@ bool TincanUac::placeCall(const std::string &calleeExt)
     // RFC 3261 17.1.1.2 is explicit: retransmission ceases on receipt of ANY
     // response, provisional included.
     bool answered = false;
-    for (int attempt = 0; attempt < 240; ++attempt) {
-        if (!answered && attempt < 6 && attempt % 2 == 0) sendToServer(invite);
+    int sinceNew = 0;   // loop passes since the current INVITE was built
+    for (int attempt = 0; attempt < 240; ++attempt, ++sinceNew) {
+        if (!answered && sinceNew < 6 && sinceNew % 2 == 0) sendToServer(_reqBuf, _reqLen);
 
         sockaddr_in src{};
         socklen_t sl = sizeof(src);
@@ -524,6 +613,18 @@ bool TincanUac::placeCall(const std::string &calleeExt)
         int code = statusCode(msg->getType());
         ESP_LOGI(TAG, "<- %.*s", (int)msg->getType().size(), msg->getType().data());
 
+        const bool challenged = (code == 401 || code == 407);
+        if (challenged) {
+            if (headerValue(msg->getCallID()) != _callId) continue;
+            if (!SipAuth::cseqMatches(msg->getCSeq(), _inviteCseq, "INVITE")) {
+                // The server repeating the challenge we already answered: our
+                // ACK got lost. Repeat it; this says nothing about the retry.
+                if (SipAuth::cseqMatches(msg->getCSeq(), _inviteCseq - 1, "INVITE"))
+                    sendToServer(_ackBuf, _ackLen);
+                continue;
+            }
+        }
+
         // Any response at all stops retransmission -- the far end has the
         // INVITE, and sending it again forks a second leg.
         answered = true;
@@ -531,7 +632,7 @@ bool TincanUac::placeCall(const std::string &calleeExt)
         if (code == 200) {
             _remoteTag = extractParam(msg->getTo(), ";tag=");
             learnRemoteMedia(msg.get());
-            sendToServer(buildAck());
+            if (buildAck(true)) sendToServer(_ackBuf, _ackLen);
             _rtpSeq = (uint16_t)esp_random();
             _rtpTs = esp_random();
             _rtpSsrc = esp_random();
@@ -539,6 +640,21 @@ bool TincanUac::placeCall(const std::string &calleeExt)
             _state = State::InCall;
             ESP_LOGI(TAG, "200 OK -> ACK; media to %s:%d", _remoteRtpIp.c_str(), _remoteRtpPort);
             return _remoteRtpPort > 0 && !_remoteRtpIp.empty();
+        }
+        if (challenged) {
+            // The server repeats a final response until it is ACKed.
+            _remoteTag = extractParam(msg->getTo(), ";tag=");
+            if (buildAck(false)) sendToServer(_ackBuf, _ackLen);
+            if (answerChallenge(code, rbuf, n, "INVITE", uri)) {
+                _remoteTag.clear();
+                _inviteBranch = randBranch();
+                ++_inviteCseq;
+                if (buildInvite(calleeExt)) {
+                    answered = false;
+                    sinceNew = -1;
+                    continue;
+                }
+            }
         }
         if (code >= 400) {
             ESP_LOGW(TAG, "call to %s rejected (%d)", calleeExt.c_str(), code);

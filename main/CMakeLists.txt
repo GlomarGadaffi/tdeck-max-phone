@@ -21,6 +21,7 @@ idf_component_register(
         "src/tca8418_keypad.cpp"
         "src/epaper_display.cpp"
         "src/tincan_uac.cpp"
+        "src/sip_auth.cpp"
         "src/g711.c"
     INCLUDE_DIRS
         "include"

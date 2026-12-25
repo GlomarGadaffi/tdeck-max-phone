@@ -56,6 +56,15 @@
 #ifndef POC_SIP_REG_EXPIRES
 #define POC_SIP_REG_EXPIRES  3600
 #endif
+// SIP digest login (#28), sent only in answer to a 401/407 challenge. Leave
+// the secret empty for an open registrar. The auth user defaults to the
+// extension; set it for a PBX that uses a separate authentication ID (3CX).
+#ifndef POC_SIP_AUTH_USER
+#define POC_SIP_AUTH_USER    ""
+#endif
+#ifndef POC_SIP_SECRET
+#define POC_SIP_SECRET       ""
+#endif
 
 // POC_TEST_DIAL is GONE (#17 landed). It was a bench workaround for a keypad
 // that could only produce '0', DEL and ENT: ENT from the Idle screen dialled a

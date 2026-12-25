@@ -70,7 +70,7 @@ perfectly and would only ever have shown up as "drawbridge ignores us".
 - A LilyGO T-Deck MAX flashed with this firmware (`sdkconfig.defaults`, no QEMU fragment).
 - `main/include/poc_config.h` edited with real Wi-Fi credentials and a real drawbridge server IP (currently `CHANGE_ME` placeholders).
 - A drawbridge instance reachable on the same LAN (host build is fastest for iteration: `./build/SipServer --ip <LAN-IP> --port 5060 --web 8080`), with a real 3CX tenant configured via its SSH sysop TUI ("PBX Config" tab) -- see drawbridge's `docs/EXTENSION_SETUP.md`.
-- **drawbridge must be in its open/self-registering registrar mode.** This firmware has no SIP digest authentication at all and treats a `401 Unauthorized` challenge as a flat rejection ([#28](../../issues/28)), so drawbridge's secure mode (learn-mode + assigned secret) will fail at step 1 with a misleading "REGISTER rejected" log rather than retrying with credentials. Confirm this before blaming the network.
+- drawbridge in open/self-registering mode, or in secure mode with this extension's secret set as `POC_SIP_SECRET` in `poc_secrets.h`. Digest login ([#28](../../issues/28)) has only been run against the host tests' scripted registrar, so bring the phone up against the open registrar first.
 - A desktop softphone on the same LAN, registered as a second extension, for steps 2 and 4.
 
 ## Status ledger (2026-08-13)
@@ -147,10 +147,12 @@ fork -- is the remaining unproven path, along with the slow tests (6, 7, 10).
 ## Troubleshooting
 
 ### If step 1 fails (never registers)
-Check drawbridge is in **open** registrar mode first -- see Prerequisites.
-A secure-mode 401 challenge is treated as rejection ([#28](../../issues/28)),
-and the log line ("REGISTER rejected") actively points away from the real
-cause.
+Read the log line. "server wants a login" means the registrar is in secure mode
+and `POC_SIP_SECRET` is not set; "server refused our credentials" means the
+secret or auth user is wrong ([#28](../../issues/28)). Drawbridge in secure
+mode answers a wrong secret or an unknown extension with a 403 instead, which
+logs "REGISTER rejected (403)". Trying drawbridge in
+**open** registrar mode separates a login problem from a network one.
 
 ### If step 2 rings but never connects
 The most likely historical cause is fixed but worth knowing: inbound
